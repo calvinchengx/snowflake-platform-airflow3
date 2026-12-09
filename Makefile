@@ -92,22 +92,10 @@ verify: ## Run a DAG and FAIL if it fails:  make verify DAG=contoso_daily
 # Airflow's log directory rather than on stdout, so nothing in CI output
 # carries it and `make down` in the cleanup step takes the container with it.
 #
-# BY MTIME, NOT BY PATH TEMPLATE. Airflow 3 has no `tasks logs` command, and
-# the on-disk layout (`dag_id=.../run_id=.../task_id=.../attempt=N.log`) encodes
-# a run_id containing `:` and `+`, which is exactly the kind of thing that gets
-# escaped differently between versions. Finding by dag and task and taking the
-# newest file sidesteps the template and picks the latest ATTEMPT, which is the
-# one that failed.
-#
-# `ls -t` RATHER THAN `find -printf`, because -printf is GNU-only. The first
-# version used it and passed a local test for the wrong reason: an interactive
-# shell had GNU find ahead of BSD find on PATH, while the recipe runs under
-# `sh`, where the same line is `find: -printf: unknown primary or operator` and
-# the guard silently reports "no log" for every task. Validated under `sh`, in
-# both directions -- a task with a log and a task without one.
-#
-# `set --` rather than a bare `ls -t $files`: with no matches, `ls -t` lists the
-# CURRENT DIRECTORY and the check reports a directory as the log file.
+# BY THE FAILED INSTANCE, NOT BY GLOB. scripts/task-log.sh reads the log of the
+# exact (task, map index) the database marks failed. Finding the newest file
+# matching `*task*` also read `land_erp` when asked for `land`, and could print
+# a map index that succeeded in place of the one that did not.
 #
 # EXITED NON-ZERO BECAUSE A PIPELINE FAILED. Every green this platform reported
 # rested on a person reading run state by hand afterwards. DoD 3 asks for green
@@ -252,16 +240,14 @@ verify: ## Run a DAG and FAIL if it fails:  make verify DAG=contoso_daily
 	     order by (state = 'failed') desc, task_id;" 2>/dev/null || true; \
 	  echo ""; \
 	  echo "and this is what they said:"; \
-	  for t in $$($(COMPOSE) exec -T postgres psql -U airflow -d airflow -t -A -c \
-	      "select task_id from task_instance \
-	       where dag_id='$(DAG)' and run_id='$$run' and state='failed' \
-	       order by task_id;" 2>/dev/null); do \
-	    echo ""; echo "--- $$t ---"; \
-	    $(COMPOSE) exec -T airflow sh -c \
-	      'set -- $$(find "$$AIRFLOW_HOME/logs" -path "*$(DAG)*" -path "*'"$$t"'*" \
-	         -name "*.log" 2>/dev/null); \
-	       if [ $$# -gt 0 ]; then tail -n $(VERIFY_LOG_TAIL) "$$(ls -t "$$@" | head -1)"; \
-	       else echo "(no log file for this task)"; fi' 2>/dev/null || true; \
+	  for row in $$($(COMPOSE) exec -T postgres psql -U airflow -d airflow -t -A -c \
+	    "select task_id || '|' || map_index from task_instance \
+	     where dag_id='$(DAG)' and run_id='$$run' and state='failed' \
+	     order by task_id, map_index" 2>/dev/null); do \
+	    t=$${row%|*}; i=$${row##*|}; \
+	    echo ""; echo "--- $$t, map index $$i ---"; \
+	    $(COMPOSE) exec -T -e TAIL=$(VERIFY_LOG_TAIL) airflow \
+	      sh -s -- $(DAG) "$$run" "$$t" "$$i" < "$(CURDIR)/scripts/task-log.sh" || true; \
 	  done; \
 	  echo ""; \
 	  echo "full logs:  make logs"; \
